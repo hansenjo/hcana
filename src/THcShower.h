@@ -155,7 +155,7 @@ public:
 
   // Coordinate correction for SHMS Preshower modules.
   //
-  
+
   Float_t YcorPr(Double_t y, Int_t side) {
 
     if (side!=0&&side!=1) {
@@ -186,7 +186,7 @@ protected:
 
   Bool_t* fPresentP;
   Int_t fEvent;
-  Int_t fADCMode;		//   != 0 if using FADC 
+  Int_t fADCMode;		//   != 0 if using FADC
    //  1 == Use the pulse int - pulse ped
     //  2 == Use the sample integral - known ped
     //  3 == Use the sample integral - sample ped
@@ -200,7 +200,8 @@ protected:
   Double_t* fNegAdcTimeWindowMax;
   Int_t* fPedPosDefault;
   Int_t* fPedNegDefault;
- Double_t fAdcTdcOffset;
+  Double_t fAdcTdcOffset;
+  Int_t fADC_RefTimeCut;
 
   Int_t fAnalyzePedestals;   // Flag for pedestal analysis.
 
