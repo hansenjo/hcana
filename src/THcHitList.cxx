@@ -74,11 +74,15 @@ initialize a hit array of hits of class hitclass
 \param[in] detmap Electronics mapping made by THcDetectorMap::FillMap
 \param[in] hitclass Name of hit class used by this detector
 \param[in] maxhits Maximum number of hits for this detector
-
+\param[in] tdcref_cut Threshold above which TDC reference times acceptable.
+ If negative, use last hit even if no hits above cut.
+\param[in] adcref_cut Threshold above which ADC reference times acceptable.
+ If negative, use last hit even if no hits above cut.
 */
 
 
-/* InitHitList should make a list of ROCs that have FADCs in them.  (Probably
+/* TODO
+InitHitList should make a list of ROCs that have FADCs in them.  (Probably
 just one.)  It then needs to figure out where the TI is and make sure
 the decoder is set up for pulling out the event time.
 
@@ -186,7 +190,7 @@ void THcHitList::InitHitList( THaDetMap* detmap, const char* hitclass,
 Clears the hit list then, finds all populated channels belonging to the detector and add
 sort it into the hitlist.  A given counter in the detector can have
 at most one entry in the hit list.  However, the raw "hit" can contain
-multiple signal types (e.g. ADC+, ADC-, TDC+, TDC-), or multiplehits for multihit tdcs.
+multiple signal types (e.g. ADC+, ADC-, TDC+, TDC-), or multiple hits for multi-hit TDCs.
 The hit list is sorted (by plane, counter) after filling.
 
 */
@@ -601,6 +605,19 @@ Int_t THcHitList::DecodeToHitList( const THaEvData& evdata, Bool_t suppresswarni
   return SINT(fNRawHits);		// Does anything care what is returned?
 }
 
+/**
+\brief Get the time shift for a module
+
+\details The time shift that is the trigger time reported by the module
+ minus the trigger time reported by the TI. Results for the current event
+ are cached in fTrigTimeShiftMap.
+
+\param[in] slot Slot number of module
+\param[in] titime Trigger time from TI
+
+\return Difference between module time and TI time
+*/
+
 Int_t THcHitList::GetTimeShift( UInt_t slot, UInt_t titime )
 {
   Int_t timeshift = 0;
@@ -617,6 +634,22 @@ Int_t THcHitList::GetTimeShift( UInt_t slot, UInt_t titime )
 
   return timeshift;
 }
+
+/**
+\brief Get the reference time from a collection of hits
+
+\param[in] nhit Number of hits in the hit collection
+\param[in] timeshift Time correction to apply in units of 1/64 ns
+\param[in] cut Threshold above (>=) which reference time is accepted
+\param[out] reftime Extracted reference time in units of 4 ns. This is the value
+ for the first hit above cut, or otherwise the value for the last hit in the
+ collection. Hits are checked in order from 0 to nhit-1.
+\param[out] difftime Difference between extracted reftime and that of previous hit
+\param[in] get_data Method for retrieving time for given hit number between 0
+ and nhit-1
+
+\return True if reftime above cut, false otherwise
+*/
 
 Bool_t
 THcHitList::GetRefTime( UInt_t nhit, Int_t timeshift, UInt_t cut,
