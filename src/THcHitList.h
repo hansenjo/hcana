@@ -41,17 +41,19 @@ public:
   void          MissReport(const char *name) const;
   void          DisableSlipCorrection() {fDisableSlipCorrection = kTRUE;}
 
+protected:
+
   UInt_t        fNRawHits;
   Int_t         fNMaxRawHits;
   UInt_t        fTDCRefTimeCut;
   UInt_t        fADCRefTimeCut;
   Bool_t        fTDC_RefTimeBest;
   Bool_t        fADC_RefTimeBest;
+  Bool_t        fHaveFADCInfo;
+  Bool_t        fDisableSlipCorrection;
+
   TClonesArray* fRawHitList; // List of raw hits
-
   THaDetMap*    fdMap;
-
-protected:
 
   struct RefChannel { // Mapping for one reference channel
     RefChannel(UInt_t crate, UInt_t slot, UInt_t chan)
@@ -75,7 +77,6 @@ protected:
   std::vector<THcRawHit::ESignalType> fSignalTypes;
 
   THcConfigEvtHandler* fPSE125;
-  Bool_t fHaveFADCInfo;
   Int_t fNSA;
   Int_t fNSB;
   Int_t fNPED;
@@ -86,7 +87,6 @@ protected:
   Decoder::THaCrateMap* fMap;	/* The Crate map */
   UInt_t fTISlot;
   UInt_t fTICrate;
-  Bool_t fDisableSlipCorrection;
   std::map<UInt_t, Int_t> fTrigTimeShiftMap;
   std::map<UInt_t, Decoder::Fadc250Module*> fFADCSlotMap;
 

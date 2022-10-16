@@ -45,10 +45,11 @@ THcHitList::THcHitList()
   , fADCRefTimeCut{0}
   , fTDC_RefTimeBest{false}
   , fADC_RefTimeBest{false}
+  , fHaveFADCInfo{false}
+  , fDisableSlipCorrection{false}
   , fRawHitList{nullptr}
   , fdMap{nullptr}
   , fPSE125{nullptr}
-  , fHaveFADCInfo{false}
   , fNSA{0}
   , fNSB{0}
   , fNPED{0}
@@ -57,7 +58,6 @@ THcHitList::THcHitList()
   , fMap{nullptr}
   , fTISlot{0}
   , fTICrate{0}
-  , fDisableSlipCorrection{false}
 {
   /// Normal constructor.
 }
