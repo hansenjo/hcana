@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <type_traits>  // make_signed
 #include <limits>
+#include <utility>
 
 using namespace std;
 using namespace Decoder;
@@ -32,7 +33,7 @@ using namespace Decoder;
 template<typename T>
 typename std::make_signed<T>::type SINT(T uint) {
   if( uint > std::numeric_limits<typename std::make_signed<T>::type>::max() )
-    throw std::out_of_range("Unsigned integer out of range");
+    throw std::out_of_range("Unsigned integer out of signed integer range");
   return static_cast<typename std::make_signed<T>::type>(uint);
 }
 
@@ -46,9 +47,6 @@ THcHitList::THcHitList()
   , fADC_RefTimeBest{false}
   , fRawHitList{nullptr}
   , fdMap{nullptr}
-  , fNRefIndex{0}
-  , fNSignals{0}
-  , fSignalTypes{nullptr}
   , fPSE125{nullptr}
   , fHaveFADCInfo{false}
   , fNSA{0}
@@ -62,14 +60,11 @@ THcHitList::THcHitList()
   , fDisableSlipCorrection{false}
 {
   /// Normal constructor.
-
-  fFADCSlotMap.clear();
 }
 
 THcHitList::~THcHitList() {
   /// Destructor
   delete fRawHitList;
-  delete [] fSignalTypes;
 }
 /**
 
@@ -122,63 +117,37 @@ void THcHitList::InitHitList( THaDetMap* detmap, const char* hitclass,
   }
   // Query a raw hit object to see what kind of data to deliver
   auto* rawhit = (THcRawHit*) (*fRawHitList)[0];
-  fNSignals = rawhit->GetNSignals();
-  delete fSignalTypes;
-  fSignalTypes = new THcRawHit::ESignalType[fNSignals];
-  for( Int_t isig = 0; isig < SINT(fNSignals); isig++ ) {
+  Int_t nsignals = rawhit->GetNSignals();
+  fSignalTypes.resize(nsignals);
+  for( Int_t isig = 0; isig < nsignals; isig++ ) {
     fSignalTypes[isig] = rawhit->GetSignalType(isig);
   }
 
   fdMap = detmap;
 
   /* Pull out all the reference channels */
-  fNRefIndex = 0;
-  fRefIndexMaps.clear();
-  /* Find the biggest refindex */
+  fRefIndexMap.clear();
   for( UInt_t i = 0; i < fdMap->GetSize(); i++ ) {
     THaDetMap::Module* d = fdMap->GetModule(i);
     if( d->plane >= 1000 ) {
-      UInt_t refindex = d->signal;
-      if( refindex >= fNRefIndex ) {
-        fNRefIndex = refindex + 1;
-      }
+      fRefIndexMap.insert(
+        make_pair(d->signal, RefChannel(d->crate, d->slot, d->lo)));
     }
   }
-  // Create the vector.  Could roll this into last loop
-  for( UInt_t i = 0; i < fNRefIndex; i++ ) {
-    RefIndexMap map{};
-    map.defined = kFALSE;
-    map.hashit = kFALSE;
-    fRefIndexMaps.push_back(map);
-  }
-  // Put the refindex mapping information in the vector
-  for( UInt_t i = 0; i < fdMap->GetSize(); i++ ) {
-    THaDetMap::Module* d = fdMap->GetModule(i);
-    if( d->plane >= 1000 ) {  // This is a reference time definition
-      auto refindex = SINT(d->signal);
-      if( refindex >= 0 ) {
-        fRefIndexMaps[refindex].crate = SINT(d->crate);
-        fRefIndexMaps[refindex].slot = SINT(d->slot);
-        fRefIndexMaps[refindex].channel = SINT(d->lo);
-        fRefIndexMaps[refindex].defined = kTRUE;
-      } else {
-        cout << "Hitlist: Invalid refindex mapping" << endl;
-      }
-    }
-  }
-  // Loop to check that requested refindex's are defined
+
+  // Loop to check that requested reference indices are defined
   // and that signal #'s are in range
   for( UInt_t i = 0; i < fdMap->GetSize(); i++ ) {
     THaDetMap::Module* d = fdMap->GetModule(i);
     Int_t refindex = d->refindex;
     if( d->plane < 1000 ) {
-      if( d->signal >= fNSignals ) {
+      if( d->signal >= fSignalTypes.size() ) {
         cout << "Invalid signal " << d->signal << " for " <<
              " (" << d->crate << ", " << d->slot <<
              ", " << d->lo << ")" << endl;
       }
       if( refindex >= 0 ) {
-        if( !fRefIndexMaps[refindex].defined ) {
+        if( fRefIndexMap.find(refindex) == fRefIndexMap.end() ) {
           cout << "Refindex " << refindex << " not defined for " <<
                " (" << d->crate << ", " << d->slot <<
                ", " << d->lo << ")" << endl;
@@ -206,6 +175,7 @@ void THcHitList::InitHitList( THaDetMap* detmap, const char* hitclass,
   fNTDCRef_miss = 0;
   fNADCRef_miss = 0;
 
+  fFADCSlotMap.clear();
   //  DisableSlipCorrection();
 }
 
@@ -222,11 +192,18 @@ The hit list is sorted (by plane, counter) after filling.
 */
 Int_t THcHitList::DecodeToHitList( const THaEvData& evdata, Bool_t suppresswarnings ) {
 
-  if( !fMap ) {      // Find the TI slot for ADCs
-    // Assumes that all FADCs are in the same crate
+  // Find the TI slot for ADCs
+  if( fDisableSlipCorrection ) {
+    fTISlot = 0;
+  }
+  else if( !fMap ) {
+    //FIXME Assumes that all FADCs are in the same crate
     //cout << "Got the Crate map" << endl;
     fMap = evdata.GetCrateMap();
-    for( UInt_t i = 0; i < fdMap->GetSize(); i++ ) { // Look for a FADC250
+    fTISlot = 0;
+    fFADCSlotMap.clear();
+    for( UInt_t i = 0; i < fdMap->GetSize(); i++ ) {
+      // Look for a FADC250
       THaDetMap::Module* d = fdMap->GetModule(i);
       auto* isfadc = dynamic_cast<Fadc250Module*>(evdata.GetModule(d->crate,
                                                                    d->slot));
@@ -243,32 +220,28 @@ Int_t THcHitList::DecodeToHitList( const THaEvData& evdata, Bool_t suppresswarni
         // Now make a map of all the FADCs in this crate
         if( fTISlot > 0 ) {
           for( UInt_t slot = 0; slot < MAXSLOT; slot++ ) {
-            auto* fadc = dynamic_cast<Fadc250Module*>(
-              evdata.GetModule(d->crate, slot));
-            if( fadc ) {
+            if( auto* fadc =
+              dynamic_cast<Fadc250Module*>(evdata.GetModule(d->crate, slot)) )
               fFADCSlotMap[slot] = fadc;
-            }
           }
         }
         break;
       }
     }
   }
-  if( fDisableSlipCorrection )
-    fTISlot = -1;
 
   UInt_t titime = 0;
   Bool_t TI_TRIGGER_TIME_FOUND = kFALSE;
   if( fTISlot > 0 ) {
     const UInt_t FUDGE = 7;
     if( evdata.GetNumHits(fTICrate, fTISlot, TIBlobModule::kTimestamp) > 0 ) {
-      TI_TRIGGER_TIME_FOUND = kTRUE;
       titime = evdata.GetData(fTICrate, fTISlot, TIBlobModule::kTimestamp, 0);
-      if( titime >= FUDGE )
+      if( titime >= FUDGE ) {
         titime -= FUDGE;
-      else {
+        TI_TRIGGER_TIME_FOUND = kTRUE;
+      } else {
         Warning(Here("DecodeToHitList"), "Invalid TI time %u - %u < 0 "
-                                         " for crate/slot = %d/%d",
+                                         " for crate/slot = %u/%u",
                 titime, FUDGE, fTICrate, fTISlot);
         titime = 0;
       }
@@ -285,143 +258,98 @@ Int_t THcHitList::DecodeToHitList( const THaEvData& evdata, Bool_t suppresswarni
   Bool_t adcref_miss = kFALSE;
 
   // Get the indexed reference times for this event
-  for( UInt_t i = 0; i < fNRefIndex; i++ ) {
-    if( fRefIndexMaps[i].defined ) {
-      if( evdata.IsMultifunction(fRefIndexMaps[i].crate,
-                                 fRefIndexMaps[i].slot) ) {
-        // Multifunction module (e.g. FADC)
-        // Make sure at least one pulse
-        UInt_t nrefhits = evdata.GetNumEvents(kPulseTime,
-                                              fRefIndexMaps[i].crate,
-                                              fRefIndexMaps[i].slot,
-                                              fRefIndexMaps[i].channel);
-        Int_t timeshift = 0;
-        if( fTISlot > 0 && TI_TRIGGER_TIME_FOUND ) {    // Get the trigger time for this module
-          if( fTrigTimeShiftMap.find(fRefIndexMaps[i].slot) == fTrigTimeShiftMap.end()
-              && fFADCSlotMap.find(fRefIndexMaps[i].slot) != fFADCSlotMap.end() )
-          {
-            fTrigTimeShiftMap[fRefIndexMaps[i].slot] =
-              static_cast<Int_t>(fFADCSlotMap[fRefIndexMaps[i].slot]
-                                   ->GetTriggerTime() - titime);
-          }
-          timeshift = fTrigTimeShiftMap[fRefIndexMaps[i].slot];
+  for( auto& refidx: fRefIndexMap ) {
+    auto& refchan = refidx.second;
+    UInt_t crate = refchan.crate;
+    UInt_t slot = refchan.slot;
+    UInt_t chan = refchan.channel;
+    refchan.has_hit = kFALSE;
+    if( evdata.IsMultifunction(crate, slot) ) {
+      // Multifunction module (e.g. FADC)
+      // Make sure at least one pulse
+      Int_t timeshift = 0;
+      if( TI_TRIGGER_TIME_FOUND ) {    // Get the trigger time for this module
+        timeshift = GetTimeShift(slot, titime);
+      }
+      UInt_t nrefhits = evdata.GetNumEvents(kPulseTime, crate, slot, chan);
+      UInt_t reftime = 0;
+      Int_t difftime = 0;
+      Bool_t goodreftime = GetRefTime(
+        nrefhits, timeshift, fADCRefTimeCut, reftime, difftime,
+        [&]( UInt_t ihit ) -> UInt_t {
+          return evdata.GetData(kPulseTime, crate, slot, chan, ihit);
+        });
+      //
+      UInt_t nrefsamples =
+        evdata.GetNumEvents(kSampleADC, crate, slot, chan);
+      if( nrefhits == 0 && nrefsamples > 0 ) {
+        THcRawAdcHit refrawhit;
+        if( fPSE125 )
+          refrawhit.SetF250Params(fPSE125->GetNSA(SINT(crate)),
+                                  fPSE125->GetNSB(SINT(crate)),
+                                  fPSE125->GetNPED(SINT(crate)));
+        else
+          refrawhit.SetF250Params(0, 0, 0);
+        // Set F250 parameters.
+        for( UInt_t isamp = 0; isamp < nrefsamples; isamp++ ) {
+          refrawhit.SetSample(
+            SINT(evdata.GetData(kSampleADC, crate, slot, chan, isamp))
+          );
         }
-        fRefIndexMaps[i].hashit = kFALSE;
-        Bool_t goodreftime = kFALSE;
-        UInt_t reftime = 0;
-        UInt_t prevtime = 0;
-        Int_t difftime = 0;
-        for( UInt_t ihit = 0; ihit < nrefhits; ihit++ ) {
-          reftime = evdata.GetData(kPulseTime,
-                                   fRefIndexMaps[i].crate,
-                                   fRefIndexMaps[i].slot,
-                                   fRefIndexMaps[i].channel,
-                                   ihit);
-          reftime += 64 * timeshift;
-          if( ihit != 0 )
-            difftime = static_cast<Int_t>(reftime - prevtime);
-          prevtime = reftime;
-          if( reftime >= fADCRefTimeCut ) {
-            goodreftime = kTRUE;
-            break;
-          }
-        }
-        //
-        UInt_t nrefsamples = evdata.GetNumEvents(kSampleADC,
-                                                 fRefIndexMaps[i].crate,
-                                                 fRefIndexMaps[i].slot,
-                                                 fRefIndexMaps[i].channel);
-        if( nrefhits == 0 && nrefsamples > 0 ) {
-          auto* refrawhit = new THcRawAdcHit();
-          Int_t ref_fNSA = 0;
-          Int_t ref_fNSB = 0;
-          Int_t ref_fNPED = 0;
-          if( fPSE125 ) {
-            ref_fNSA = fPSE125->GetNSA(SINT(fRefIndexMaps[i].crate));
-            ref_fNSB = fPSE125->GetNSB(SINT(fRefIndexMaps[i].crate));
-            ref_fNPED = fPSE125->GetNPED(SINT(fRefIndexMaps[i].crate));
-          }
-          // Set F250 parameters.
-          refrawhit->SetF250Params(ref_fNSA, ref_fNSB, ref_fNPED);
-          for( UInt_t isamp = 0; isamp < nrefsamples; isamp++ ) {
-            refrawhit->SetSample(
-              SINT(evdata.GetData(kSampleADC,
-                                  fRefIndexMaps[i].crate,
-                                  fRefIndexMaps[i].slot,
-                                  fRefIndexMaps[i].channel,
-                                  isamp))
-            );
-          }
-          refrawhit->SetSampThreshold(20.);
-          refrawhit->SetSampIntTimePedestalPeak();
-          UInt_t NRefSampPulses = refrawhit->GetNSampPulses();
-          for( UInt_t ihit = 0; ihit < NRefSampPulses; ihit++ ) {
-            reftime = refrawhit->GetSampPulseTimeRaw(ihit);
-            reftime += 64 * timeshift;
-            if( ihit != 0 )
-              difftime = static_cast<Int_t>(reftime - prevtime);
-            prevtime = reftime;
-            if( reftime >= fADCRefTimeCut ) {
-              goodreftime = kTRUE;
-              break;
-            }
-          }
-        }
-        //
-        if( goodreftime || (nrefhits > 0 && fADC_RefTimeBest) ||
-            (nrefsamples > 0 && fADC_RefTimeBest) ) {
-          fRefIndexMaps[i].reftime = reftime;
-          fRefIndexMaps[i].refdifftime = difftime;
-          fRefIndexMaps[i].hashit = kTRUE;
-        }
-      } else {      // Assume this is a TDC
-        UInt_t nrefhits = evdata.GetNumHits(fRefIndexMaps[i].crate,
-                                            fRefIndexMaps[i].slot,
-                                            fRefIndexMaps[i].channel);
-        fRefIndexMaps[i].hashit = kFALSE;
-        // Only take first hit in this reference channel that is bigger
-        // than fTDC_RefTimeCut
-        Bool_t goodreftime = kFALSE;
-        UInt_t reftime = 0;
-        UInt_t prevtime = 0;
-        Int_t difftime = 0;
-        for( UInt_t ihit = 0; ihit < nrefhits; ihit++ ) {
-          reftime = evdata.GetData(fRefIndexMaps[i].crate,
-                                   fRefIndexMaps[i].slot,
-                                   fRefIndexMaps[i].channel,
-                                   ihit);
-          if( ihit != 0 )
-            difftime = static_cast<Int_t>(reftime - prevtime);
-          prevtime = reftime;
-          if( reftime >= fTDCRefTimeCut ) {
-            goodreftime = kTRUE;
-            break;
-          }
-        }
-        if( goodreftime || (nrefhits > 0 && fTDC_RefTimeBest) ) {
-          fRefIndexMaps[i].reftime = reftime;
-          fRefIndexMaps[i].refdifftime = difftime;
-          fRefIndexMaps[i].hashit = kTRUE;
-        }
+        refrawhit.SetSampThreshold(20.);
+        refrawhit.SetSampIntTimePedestalPeak();
+        goodreftime = GetRefTime(
+          refrawhit.GetNSampPulses(), timeshift, fADCRefTimeCut,
+          reftime, difftime,
+          [&]( UInt_t ihit ) -> UInt_t {
+            return refrawhit.GetSampPulseTimeRaw(ihit);
+          });
+      }
+      //
+      if( goodreftime || (nrefhits > 0 && fADC_RefTimeBest) ||
+          (nrefsamples > 0 && fADC_RefTimeBest) ) {
+        refchan.reftime = reftime;
+        refchan.refdifftime = difftime;
+        refchan.has_hit = kTRUE;
+      }
+    } else {      // Assume this is a TDC
+      UInt_t nrefhits = evdata.GetNumHits(crate, slot, chan);
+      // Only take first hit in this reference channel that is bigger
+      // than fTDCRefTimeCut
+      UInt_t reftime = 0;
+      Int_t difftime = 0;
+      Bool_t goodreftime = GetRefTime(
+        nrefhits, 0, fTDCRefTimeCut, reftime, difftime,
+        [&]( UInt_t ihit ) -> UInt_t {
+          return evdata.GetData(crate, slot, chan, ihit);
+        });
+      if( goodreftime || (nrefhits > 0 && fTDC_RefTimeBest) ) {
+        refchan.reftime = reftime;
+        refchan.refdifftime = difftime;
+        refchan.has_hit = kTRUE;
       }
     }
   }
+
   for( UInt_t i = 0; i < fdMap->GetSize(); i++ ) {
     THaDetMap::Module* d = fdMap->GetModule(i);
 
     // Loop over all channels that have a hit.
     //    cout << "Crate/Slot: " << d->crate << "/" << d->slot << endl;
-    auto plane = SINT(d->plane);
-    if( plane >= 1000 ) continue; // Skip reference times
-    auto signal = SINT(d->signal);
-    UInt_t signaltype = fSignalTypes[signal];
+    if( d->plane >= 1000 )
+      continue; // Skip reference times
+    UInt_t signaltype =
+      // Checked in InitHitList(), but only resulting in a warning, so protect
+      // against possible crash here
+      d->signal < fSignalTypes.size() ? fSignalTypes[d->signal]
+                                      : THcRawHit::kUndefined;
     Bool_t multifunction = evdata.IsMultifunction(d->crate, d->slot);
+    auto plane = SINT(d->plane);
+    auto signal = SINT(d->signal);
     // Should probably get the Decoder::Module object and use its
     // methods.  Saving a THaEvData::GetModule call every time
 
     for( UInt_t j = 0; j < evdata.GetNumChan(d->crate, d->slot); j++ ) {
-      THcRawHit* rawhit = nullptr;
-
       UInt_t chan = evdata.GetNextChan(d->crate, d->slot, j);
       if( chan < d->lo || chan > d->hi ) continue;     // Not one of my channels
 
@@ -433,23 +361,24 @@ Int_t THcHitList::DecodeToHitList( const THaEvData& evdata, Bool_t suppresswarni
       // << counter << " " << signal << endl;
       // Search hit list for plane and counter
       // We could do sorting
-      UInt_t thishit = 0;
-      while( thishit < fNRawHits ) {
-        rawhit = (THcRawHit*) (*fRawHitList)[SINT(thishit)];
+      THcRawHit* rawhit = nullptr;
+      UInt_t hitidx = 0;
+      while( hitidx < fNRawHits ) {
+        rawhit = (THcRawHit*) (*fRawHitList)[SINT(hitidx)];
         if( plane == rawhit->fPlane && counter == rawhit->fCounter ) {
-          //  cout << "Found as " << thishit << "/" << fNRawHits
+          //  cout << "Found as " << hitidx << "/" << fNRawHits
           //       << " pl = " << plane << " c = " << counter << endl;
           break;
         }
-        thishit++;
+        hitidx++;
       }
 
-      if( thishit == fNRawHits ) {
-        rawhit = (THcRawHit*) fRawHitList->ConstructedAt(SINT(thishit), "");
-        fNRawHits++;
+      if( hitidx == fNRawHits ) {
+        ++fNRawHits;
+        rawhit = (THcRawHit*) fRawHitList->ConstructedAt(SINT(hitidx), "");
         rawhit->fPlane = plane;
         rawhit->fCounter = counter;
-        //	cout << "Found as " << thishit << " = " << fNRawHits
+        //	cout << "Found as " << hitidx << " = " << fNRawHits
         //     	 << " pl = " << plane << " c = " << counter << endl;
       }
 
@@ -465,23 +394,13 @@ Int_t THcHitList::DecodeToHitList( const THaEvData& evdata, Bool_t suppresswarni
         // Get the reference time.
         if( d->refchan >= 0 ) {
           UInt_t nrefhits = evdata.GetNumHits(d->crate, d->slot, d->refchan);
-          Bool_t goodreftime = kFALSE;
           UInt_t reftime = 0;
-          UInt_t prevtime = 0;
           Int_t difftime = 0;
-          for( UInt_t ihit = 0; ihit < nrefhits; ihit++ ) {
-            reftime = SINT(evdata.GetData(d->crate,
-                                          d->slot,
-                                          d->refchan,
-                                          ihit));
-            if( ihit != 0 )
-              difftime = static_cast<Int_t>(reftime - prevtime);
-            prevtime = reftime;
-            if( reftime >= fTDCRefTimeCut ) {
-              goodreftime = kTRUE;
-              break;
-            }
-          }
+          Bool_t goodreftime = GetRefTime(
+            nrefhits, 0, fTDCRefTimeCut, reftime, difftime,
+            [&]( UInt_t ihit ) -> UInt_t {
+              return evdata.GetData(d->crate, d->slot, d->refchan, ihit);
+            });
           // If RefTimeBest flag set, take the last hit if none of the
           // hits make the RefTimeCut
           if( goodreftime || (nrefhits > 0 && fTDC_RefTimeBest) ) {
@@ -493,20 +412,21 @@ Int_t THcHitList::DecodeToHitList( const THaEvData& evdata, Bool_t suppresswarni
                  ", " << chan << ")" << endl;
             tdcref_miss = kTRUE;
           }
-        } else {
-          if( d->refindex >= 0 && d->refindex < SINT(fNRefIndex) ) {
-            if( fRefIndexMaps[d->refindex].hashit ) {
-              rawhit->SetReference(
-                signal, static_cast<Int_t>(fRefIndexMaps[d->refindex].reftime));
-              rawhit->SetReferenceDiff(
-                signal, fRefIndexMaps[d->refindex].refdifftime);
+        } else if( d->refindex >= 0 ) {
+          auto refidx = fRefIndexMap.find(d->refindex);
+          // Checked in InitHitList(), but only resulting in a warning
+          if( refidx != fRefIndexMap.end() ) {
+            const auto& refchan = refidx->second;
+            if( refchan.has_hit ) {
+              rawhit->SetReference(signal, static_cast<Int_t>(refchan.reftime));
+              rawhit->SetReferenceDiff(signal, refchan.refdifftime);
             } else {
               if( !suppresswarnings ) {
                 cout << "HitList(event=" << evdata.GetEvNum() << "): refindex "
                      << d->refindex
-                     << " (" << fRefIndexMaps[d->refindex].crate
-                     << ", " << fRefIndexMaps[d->refindex].slot
-                     << ", " << fRefIndexMaps[d->refindex].channel << ")"
+                     << " (" << refchan.crate
+                     << ", " << refchan.slot
+                     << ", " << refchan.channel << ")"
                      << " missing for (" << d->crate << ", " << d->slot
                      << ", " << chan << ")" << endl;
                 tdcref_miss = kTRUE;
@@ -552,15 +472,8 @@ Int_t THcHitList::DecodeToHitList( const THaEvData& evdata, Bool_t suppresswarni
                                              chan);
         // Assume that the # of pulses for kPulseTime, kPulsePeak and kPulsePedestal are same;
         Int_t timeshift = 0;
-        if( fTISlot > 0 && TI_TRIGGER_TIME_FOUND ) {    // Get the trigger time for this module
-          auto sslot = SINT(d->slot);
-          if( fTrigTimeShiftMap.find(sslot) == fTrigTimeShiftMap.end() &&
-              fFADCSlotMap.find(sslot) != fFADCSlotMap.end() ) {
-            fTrigTimeShiftMap[sslot]
-              = static_cast<Int_t>(fFADCSlotMap[sslot]
-                                     ->GetTriggerTime() - titime);
-          }
-          timeshift = fTrigTimeShiftMap[sslot];
+        if( TI_TRIGGER_TIME_FOUND ) {    // Get the trigger time for this module
+          timeshift = GetTimeShift(d->slot, titime);
         }
         for( UInt_t ipulse = 0; ipulse < npulses; ipulse++ ) {
           rawhit->SetDataTimePedestalPeak(
@@ -584,65 +497,41 @@ Int_t THcHitList::DecodeToHitList( const THaEvData& evdata, Bool_t suppresswarni
                                                 d->crate,
                                                 d->slot,
                                                 d->refchan);
-          Bool_t goodreftime = kFALSE;
-          UInt_t reftime = 0;
-          UInt_t prevtime = 0;
-          Int_t difftime = 0;
           timeshift = 0;
-          if( fTISlot > 0 && TI_TRIGGER_TIME_FOUND ) {    // Get the trigger time for this module
-            auto sslot = SINT(d->slot);
-            if( fTrigTimeShiftMap.find(sslot) == fTrigTimeShiftMap.end() &&
-                fFADCSlotMap.find(sslot) != fFADCSlotMap.end() ) {
-              fTrigTimeShiftMap[sslot]
-                = static_cast<Int_t>(fFADCSlotMap[sslot]
-                                       ->GetTriggerTime() - titime);
-            }
-            timeshift = fTrigTimeShiftMap[sslot];
+          if( TI_TRIGGER_TIME_FOUND ) {    // Get the trigger time for this module
+            timeshift = GetTimeShift(d->slot, titime);
           }
-          for( UInt_t ihit = 0; ihit < nrefhits; ihit++ ) {
-            reftime = evdata.GetData(kPulseTime,
-                                     d->crate,
-                                     d->slot,
-                                     d->refchan,
-                                     ihit);
-            reftime += 64 * timeshift;
-            if( ihit != 0 )
-              difftime = static_cast<Int_t>(reftime - prevtime);
-            prevtime = reftime;
-            if( reftime >= fADCRefTimeCut ) {
-              goodreftime = kTRUE;
-              break;
-            }
-          }
+          UInt_t reftime = 0;
+          Int_t difftime = 0;
+          Bool_t goodreftime = GetRefTime(
+            nrefhits, timeshift, fADCRefTimeCut, reftime, difftime,
+            [&]( UInt_t ihit ) -> UInt_t {
+              return evdata.GetData(kPulseTime, d->crate, d->slot,
+                                    d->refchan, ihit);
+            });
           //
           UInt_t nrefsamples = evdata.GetNumEvents(kSampleADC,
                                                    d->crate,
                                                    d->slot,
                                                    d->refchan);
           if( nrefhits == 0 && nrefsamples > 0 ) {
-            auto* refrawhit = new THcRawAdcHit();
+            THcRawAdcHit refrawhit;
             for( UInt_t isamp = 0; isamp < nrefsamples; isamp++ ) {
-              refrawhit->SetSample(SINT(evdata.GetData(kSampleADC,
-                                                       d->crate,
-                                                       d->slot,
-                                                       d->refchan,
-                                                       isamp))
+              refrawhit.SetSample(SINT(evdata.GetData(kSampleADC,
+                                                      d->crate,
+                                                      d->slot,
+                                                      d->refchan,
+                                                      isamp))
               );
             }
-            refrawhit->SetSampThreshold(20.);
-            refrawhit->SetSampIntTimePedestalPeak();
-            UInt_t NRefSampPulses = refrawhit->GetNSampPulses();
-            for( UInt_t ihit = 0; ihit < NRefSampPulses; ihit++ ) {
-              reftime = refrawhit->GetSampPulseTimeRaw(ihit);
-              reftime += 64 * timeshift;
-              if( ihit != 0 )
-                difftime = static_cast<Int_t>(reftime - prevtime);
-              prevtime = reftime;
-              if( reftime >= fADCRefTimeCut ) {
-                goodreftime = kTRUE;
-                break;
-              }
-            }
+            refrawhit.SetSampThreshold(20.);
+            refrawhit.SetSampIntTimePedestalPeak();
+            goodreftime = GetRefTime(
+              refrawhit.GetNSampPulses(), timeshift, fADCRefTimeCut,
+              reftime, difftime,
+              [&]( UInt_t ihit ) -> UInt_t {
+                return refrawhit.GetSampPulseTimeRaw(ihit);
+              });
           }
           //
           // If RefTimeBest flag set, take the last hit if none of the
@@ -659,22 +548,24 @@ Int_t THcHitList::DecodeToHitList( const THaEvData& evdata, Bool_t suppresswarni
 #endif
             adcref_miss = kTRUE;
           }
-        } else {
-          if( d->refindex >= 0 && d->refindex < SINT(fNRefIndex) ) {
-            if( fRefIndexMaps[d->refindex].hashit ) {
-              rawhit->SetReference(
-                signal, static_cast<Int_t>(fRefIndexMaps[d->refindex].reftime));
-              rawhit->SetReferenceDiff(
-                signal, fRefIndexMaps[d->refindex].refdifftime);
+        } else if( d->refindex >= 0 ) {
+          auto refidx = fRefIndexMap.find(d->refindex);
+          // Checked in InitHitList(), but only resulting in a warning
+          if( refidx != fRefIndexMap.end() ) {
+            const auto& refchan = refidx->second;
+            if( refchan.has_hit ) {
+              rawhit->SetReference(signal, static_cast<Int_t>(refchan.reftime));
+              rawhit->SetReferenceDiff(signal, refchan.refdifftime);
             } else {
               if( !suppresswarnings ) {
 #ifndef SUPPRESSMISSINGADCREFTIMEMESSAGES
-                cout << "HitList(event=" << evdata.GetEvNum() << "): refindex " << d->refindex <<
-                  " (" << fRefIndexMaps[d->refindex].crate <<
-                  ", " << fRefIndexMaps[d->refindex].slot <<
-                  ", " << fRefIndexMaps[d->refindex].channel << ")" <<
-                  " missing for (" << d->crate << ", " << d->slot <<
-                  ", " << chan << ")" << endl;
+                cout << "HitList(event=" << evdata.GetEvNum() << "): "
+                     << "refindex " << d->refindex
+                     << " (" << refchan.crate
+                     << ", " << refchan.slot
+                     << ", " << refchan.channel << ")"
+                     << " missing for (" << d->crate << ", " << d->slot
+                     << ", " << chan << ")" << endl;
 #endif
                 adcref_miss = kTRUE;
               }
@@ -685,25 +576,69 @@ Int_t THcHitList::DecodeToHitList( const THaEvData& evdata, Bool_t suppresswarni
     }
   }
 #if 1
-  if( fTISlot > 0 && TI_TRIGGER_TIME_FOUND ) {
-    //    cout << "TI ROC: " << fTICrate << "   TI Time: " << titime << endl;
-    for( auto& it: fTrigTimeShiftMap ) {
-      if( it.second < -3 || it.second > 3 ) {
-        cout << "Big ADC Trigger Time Shift, ROC " << fTICrate << endl;
-        cout << it.first << " " << it.second << endl;
+  if( fTISlot > 0 ) {
+    if( TI_TRIGGER_TIME_FOUND ) {
+      //    cout << "TI ROC: " << fTICrate << "   TI Time: " << titime << endl;
+      for( auto& it: fTrigTimeShiftMap ) {
+        if( it.second < -3 || it.second > 3 ) {
+          cout << "Big ADC Trigger Time Shift, ROC " << fTICrate << endl;
+          cout << it.first << " " << it.second << endl;
+        }
       }
+    } else {
+      cout << "TI Trigger Time Not found for event type = " << evdata.GetEvType()
+           << " event num = " << evdata.GetEvNum() << " TI Crate = " << fTICrate
+           << " TI Slot = " << fTISlot << endl;
     }
-  } else if( fTISlot > 0 && !TI_TRIGGER_TIME_FOUND ) {
-    // cout << "TI Trigger Time Not found for event type = " << evdata.GetEvType()
-    //      << " event num = " << evdata.GetEvNum() << " TI Crate = " << fTICrate
-    //      << " TI Slot = " << fTISlot << endl;
   }
 #endif
   fRawHitList->Sort(SINT(fNRawHits));
 
-  fNTDCRef_miss += (tdcref_miss ? 1 : 0);
-  fNADCRef_miss += (adcref_miss ? 1 : 0);
+  if( tdcref_miss )
+    ++fNTDCRef_miss;
+  if( adcref_miss )
+    ++fNADCRef_miss;
   return SINT(fNRawHits);		// Does anything care what is returned?
+}
+
+Int_t THcHitList::GetTimeShift( UInt_t slot, UInt_t titime )
+{
+  Int_t timeshift = 0;
+
+  auto ishift = fTrigTimeShiftMap.find(slot);
+  if( ishift == fTrigTimeShiftMap.end() ) {
+    auto ifadc = fFADCSlotMap.find(slot);
+    if( ifadc != fFADCSlotMap.end() ) {
+      timeshift = static_cast<Int_t>(ifadc->second->GetTriggerTime() - titime);
+      fTrigTimeShiftMap.emplace(slot, timeshift);
+    }
+  } else
+    timeshift = ishift->second;
+
+  return timeshift;
+}
+
+Bool_t
+THcHitList::GetRefTime( UInt_t nhit, Int_t timeshift, UInt_t cut,
+                        UInt_t& reftime, Int_t& difftime,
+                        const std::function<UInt_t( UInt_t )>& get_data )
+{
+  Bool_t goodreftime = kFALSE;
+  UInt_t prevtime = 0;
+  reftime = 0;
+  difftime = 0;
+  for( UInt_t ihit = 0; ihit < nhit; ihit++ ) {
+    reftime = get_data(ihit);
+    reftime += 64 * timeshift;
+    if( ihit != 0 )
+      difftime = static_cast<Int_t>(reftime - prevtime);
+    prevtime = reftime;
+    if( reftime >= cut ) {
+      goodreftime = kTRUE;
+      break;
+    }
+  }
+  return goodreftime;
 }
 
 void THcHitList::CreateMissReportParms(const char *prefix) const

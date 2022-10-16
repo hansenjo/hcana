@@ -7,7 +7,9 @@
 #include "TClonesArray.h"
 
 #include <iomanip>
+#include <vector>
 #include <map>
+#include <functional>
 
 namespace Decoder { class THaCrateMap; class Fadc250Module; }
 using namespace std;
@@ -51,22 +53,26 @@ public:
 
 protected:
 
-  struct RefIndexMap { // Mapping for one reference channel
-    Bool_t defined;
-    Bool_t hashit;
+  struct RefChannel { // Mapping for one reference channel
+    RefChannel(UInt_t crate, UInt_t slot, UInt_t chan)
+      : crate{crate}
+      , slot{slot}
+      , channel{chan}
+      , reftime{0}
+      , refdifftime{0}
+      , has_hit{false}
+    {}
+    RefChannel() : RefChannel(0,0,0) {}
     UInt_t crate;
     UInt_t slot;
     UInt_t channel;
     UInt_t reftime;
-    Int_t refdifftime;
+    Int_t  refdifftime;
+    Bool_t has_hit;
   };
-  std::vector<RefIndexMap> fRefIndexMaps;
-  // Should this be a sparse list instead in case user
-  // picks ridiculously large refindexes?
+  std::map<UInt_t, RefChannel> fRefIndexMap;
 
-  UInt_t fNRefIndex;
-  UInt_t fNSignals;
-  THcRawHit::ESignalType *fSignalTypes;
+  std::vector<THcRawHit::ESignalType> fSignalTypes;
 
   THcConfigEvtHandler* fPSE125;
   Bool_t fHaveFADCInfo;
@@ -83,6 +89,11 @@ protected:
   Bool_t fDisableSlipCorrection;
   std::map<UInt_t, Int_t> fTrigTimeShiftMap;
   std::map<UInt_t, Decoder::Fadc250Module*> fFADCSlotMap;
+
+  Int_t GetTimeShift( UInt_t slot, UInt_t titime );
+  static Bool_t GetRefTime( UInt_t nhit, Int_t timeshift, UInt_t cut,
+                            UInt_t& reftime, Int_t& difftime,
+                            const std::function<UInt_t( UInt_t )>& get_data );
 
   ClassDef(THcHitList,0);  // List of raw hits sorted by plane, counter
 };
