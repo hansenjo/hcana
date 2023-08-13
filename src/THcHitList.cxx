@@ -288,13 +288,24 @@ Int_t THcHitList::DecodeToHitList( const THaEvData& evdata, Bool_t suppresswarni
         evdata.GetNumEvents(kSampleADC, crate, slot, chan);
       if( nrefhits == 0 && nrefsamples > 0 ) {
         THcRawAdcHit refrawhit;
-        if( fPSE125 )
-          refrawhit.SetF250Params(fPSE125->GetNSA(SINT(crate)),
-                                  fPSE125->GetNSB(SINT(crate)),
-                                  fPSE125->GetNPED(SINT(crate)));
-        else
-          refrawhit.SetF250Params(0, 0, 0);
+        Int_t ref_fNSA = 0;
+        Int_t ref_fNSB = 0;
+        Int_t ref_fNPED = 0;
+        if( fPSE125 ) {
+          ref_fNSA = fPSE125->GetNSA(SINT(crate));
+          ref_fNSB = fPSE125->GetNSB(SINT(crate));
+          ref_fNPED = fPSE125->GetNPED(SINT(crate));
+          // DJH 14 Sep 22 -- fudge for now until I fix 125 decode
+          if (ref_fNSA == -1) ref_fNSA  = 26;
+          if (ref_fNSB == -1) ref_fNSB  = 3;
+          if (ref_fNPED == -1) ref_fNPED = 4;
+        } else {
+          ref_fNSA  = 26;
+          ref_fNSB  = 3;
+          ref_fNPED = 4;
+        }
         // Set F250 parameters.
+        refrawhit.SetF250Params(ref_fNSA, ref_fNSB, ref_fNPED);
         for( UInt_t isamp = 0; isamp < nrefsamples; isamp++ ) {
           refrawhit.SetSample(
             SINT(evdata.GetData(kSampleADC, crate, slot, chan, isamp))
@@ -445,11 +456,20 @@ Int_t THcHitList::DecodeToHitList( const THaEvData& evdata, Bool_t suppresswarni
             fNSA = fPSE125->GetNSA(SINT(d->crate));
             fNSB = fPSE125->GetNSB(SINT(d->crate));
             fNPED = fPSE125->GetNPED(SINT(d->crate));
+            if (fNSA == -1) fNSA  = 26;
+            if (fNSB == -1) fNSB  = 3;
+            if (fNPED == -1) fNPED = 4;
             fHaveFADCInfo = kTRUE;
           }
-          // Set F250 parameters.
-          rawhit->SetF250Params(fNSA, fNSB, fNPED);
+
+        } else if (!fHaveFADCInfo) {
+          fNSA  = 26;
+          fNSB  = 3;
+          fNPED = 4;
+          fHaveFADCInfo = kTRUE;
         }
+        // Set F250 parameters.
+        rawhit->SetF250Params(fNSA, fNSB, fNPED);
 
         // Copy the samples
         UInt_t nsamples = evdata.GetNumEvents(kSampleADC,
